@@ -12,7 +12,7 @@ import 'reviews_screen.dart';
 
 class ProductScreen extends StatefulWidget {
   const ProductScreen(this.productId, {super.key});
-  final int productId;
+  final String productId;
 
   @override
   State<ProductScreen> createState() => _ProductScreenState();

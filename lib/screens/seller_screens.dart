@@ -11,8 +11,8 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import 'orders_screen.dart';
 
-/// Android-ийн SQLite нэг мөрөнд ~2MB-аас их өгөгдөл уншдаггүй.
-const _maxImageBytes = 1024 * 1024;
+/// Firestore-ийн нэг баримт 1MB-аас хэтрэхгүй тул зургийг жижиг байлгана.
+const _maxImageBytes = 700 * 1024;
 
 Future<void> showSellerRequest(BuildContext context) =>
     showFormSheet<void>(context, const _SellerRequestForm());
@@ -143,7 +143,7 @@ class ProductAdminCard extends StatelessWidget {
     await guard(
       context,
       () => context.read<AppState>().run(
-        (repo, user) => repo.deleteProduct(user, product.id),
+        (repo, _) => repo.deleteProduct(product.id),
       ),
     );
   }
@@ -237,7 +237,7 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
     if (file == null) return;
     final bytes = await file.readAsBytes();
     if (bytes.length > _maxImageBytes) {
-      throw const AppError('Зураг 1MB-аас бага байх ёстой.');
+      throw const AppError('Зураг 700KB-аас бага байх ёстой.');
     }
     if (mounted) setState(() => _image = bytes);
   });
@@ -247,15 +247,19 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
     final saved = await guard(
       context,
       () => context.read<AppState>().run(
-        (repo, user) => repo.saveProduct(user, widget.product?.id, {
-          'name': _name.text.trim(),
-          'type': _type,
-          'price': int.parse(_price.text),
-          'stock': _stockValue,
-          'location': _location,
-          'description': _description.text.trim(),
-          'image': _image,
-        }),
+        (repo, user) => repo.saveProduct(
+          user,
+          widget.product?.id,
+          values: {
+            'name': _name.text.trim(),
+            'type': _type,
+            'price': int.parse(_price.text),
+            'stock': _stockValue,
+            'location': _location,
+            'description': _description.text.trim(),
+          },
+          image: _image,
+        ),
       ),
     );
     if (saved && mounted) Navigator.pop(context);

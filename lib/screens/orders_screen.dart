@@ -176,7 +176,7 @@ class _OrderCard extends StatelessWidget {
 
 class OrderDetailScreen extends StatelessWidget {
   const OrderDetailScreen(this.orderId, {super.key});
-  final int orderId;
+  final String orderId;
 
   Future<void> _setStatus(
     BuildContext context,
@@ -191,7 +191,7 @@ class OrderDetailScreen extends StatelessWidget {
     await guard(
       context,
       () => context.read<AppState>().run(
-        (repo, user) => repo.setOrderStatus(user, order, status),
+        (repo, _) => repo.setOrderStatus(order, status),
       ),
     );
   }
@@ -200,7 +200,7 @@ class OrderDetailScreen extends StatelessWidget {
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('Хүргэлтийн мэдээлэл')),
     body: Loader<Order?>(
-      load: (repo, user) => repo.order(user, orderId),
+      load: (repo, _) => repo.order(orderId),
       builder: (context, order) {
         if (order == null) {
           return const EmptyView(Icons.search_off, 'Захиалга олдсонгүй.');

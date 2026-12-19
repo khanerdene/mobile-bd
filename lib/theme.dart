@@ -14,8 +14,8 @@ class AppColors {
 ThemeData buildTheme() {
   return ThemeData(
     colorScheme: ColorScheme.fromSeed(
-      seedColor: AppColors.green,
-      primary: AppColors.red,  
+      seedColor: AppColors.red,
+      primary: AppColors.red,
       onPrimary: Colors.white,
       surface: AppColors.background,
       onSurface: AppColors.dark,

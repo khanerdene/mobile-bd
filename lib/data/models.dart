@@ -1,25 +1,31 @@
 import 'dart:typed_data';
 
-typedef DbRow = Map<String, Object?>;
+import 'package:cloud_firestore/cloud_firestore.dart' show Blob, Timestamp;
 
-DateTime _date(Object? ms) => DateTime.fromMillisecondsSinceEpoch(ms as int);
+typedef Json = Map<String, dynamic>;
+
+/// Серверийн цаг хараахан ирээгүй бол одоогийн цагийг авна.
+DateTime _date(Object? value) =>
+    value is Timestamp ? value.toDate() : DateTime.now();
+
+double _double(Object? value) => (value as num).toDouble();
+int _int(Object? value) => (value as num).toInt();
 
 enum SellerStatus { none, pending, approved, rejected }
 
 class User {
-  User.fromRow(DbRow r)
-    : id = r['id'] as int,
-      name = r['name'] as String,
-      email = r['email'] as String,
-      isAdmin = r['is_admin'] == 1,
-      sellerStatus = SellerStatus.values.byName(r['seller_status'] as String),
-      sellerLocation = r['seller_location'] as String?,
-      sellerPhone = r['seller_phone'] as String?,
-      payMethod = r['pay_method'] as String,
-      notifyDelivery = r['notify_delivery'] == 1,
-      notifyNew = r['notify_new'] == 1;
+  User.fromJson(this.id, Json json)
+    : name = json['name'] as String,
+      email = json['email'] as String,
+      isAdmin = json['isAdmin'] == true,
+      sellerStatus = SellerStatus.values.byName(json['sellerStatus'] as String),
+      sellerLocation = json['sellerLocation'] as String?,
+      sellerPhone = json['sellerPhone'] as String?,
+      payMethod = json['payMethod'] as String,
+      notifyDelivery = json['notifyDelivery'] == true,
+      notifyNew = json['notifyNew'] == true;
 
-  final int id;
+  final String id;
   final String name;
   final String email;
   final bool isAdmin;
@@ -34,22 +40,23 @@ class User {
 }
 
 class Product {
-  Product.fromRow(DbRow r)
-    : id = r['id'] as int,
-      sellerId = r['seller_id'] as int,
-      sellerName = r['seller_name'] as String,
-      name = r['name'] as String,
-      type = r['type'] as String,
-      price = r['price'] as int,
-      stock = (r['stock'] as num).toDouble(),
-      location = r['location'] as String,
-      description = r['description'] as String,
-      image = r['image'] as Uint8List?,
-      rating = (r['rating'] as num?)?.toDouble() ?? 0,
-      reviewCount = r['review_count'] as int;
+  Product.fromJson(this.id, Json json)
+    : sellerId = json['sellerId'] as String,
+      sellerName = json['sellerName'] as String,
+      name = json['name'] as String,
+      type = json['type'] as String,
+      price = _int(json['price']),
+      stock = _double(json['stock']),
+      location = json['location'] as String,
+      description = json['description'] as String,
+      image = (json['image'] as Blob?)?.bytes,
+      ratingSum = _int(json['ratingSum']),
+      reviewCount = _int(json['ratingCount']),
+      deleted = json['deleted'] == true,
+      createdAt = _date(json['createdAt']);
 
-  final int id;
-  final int sellerId;
+  final String id;
+  final String sellerId;
   final String sellerName;
   final String name;
   final String type;
@@ -62,8 +69,12 @@ class Product {
   final String location;
   final String description;
   final Uint8List? image;
-  final double rating;
+  final int ratingSum;
   final int reviewCount;
+  final bool deleted;
+  final DateTime createdAt;
+
+  double get rating => reviewCount == 0 ? 0 : ratingSum / reviewCount;
 }
 
 class CartLine {
@@ -76,15 +87,14 @@ class CartLine {
 }
 
 class Address {
-  Address.fromRow(DbRow r)
-    : id = r['id'] as int,
-      name = r['name'] as String,
-      phone = r['phone'] as String,
-      city = r['city'] as String,
-      detail = r['detail'] as String,
-      isDefault = r['is_default'] == 1;
+  Address.fromJson(this.id, Json json)
+    : name = json['name'] as String,
+      phone = json['phone'] as String,
+      city = json['city'] as String,
+      detail = json['detail'] as String,
+      isDefault = json['isDefault'] == true;
 
-  final int id;
+  final String id;
   final String name;
   final String phone;
   final String city;
@@ -105,45 +115,48 @@ enum OrderStatus {
 }
 
 class Order {
-  Order.fromRow(DbRow r, this.items)
-    : id = r['id'] as int,
-      buyerId = r['buyer_id'] as int,
-      buyerName = r['buyer_name'] as String,
-      sellerId = r['seller_id'] as int,
-      sellerName = r['seller_name'] as String,
-      address = r['address'] as String,
-      payMethod = r['pay_method'] as String,
-      subtotal = r['subtotal'] as int,
-      fee = r['delivery_fee'] as int,
-      status = OrderStatus.values.byName(r['status'] as String),
-      createdAt = _date(r['created_at']);
+  Order.fromJson(this.id, Json json)
+    : buyerId = json['buyerId'] as String,
+      buyerName = json['buyerName'] as String,
+      sellerId = json['sellerId'] as String,
+      sellerName = json['sellerName'] as String,
+      address = json['address'] as String,
+      payMethod = json['payMethod'] as String,
+      fee = _int(json['deliveryFee']),
+      status = OrderStatus.values.byName(json['status'] as String),
+      createdAt = _date(json['createdAt']),
+      items = [
+        for (final MapEntry(:key, :value) in (json['items'] as Map).entries)
+          OrderItem.fromJson(key as String, value as Map),
+      ];
 
-  final int id;
-  final int buyerId;
+  final String id;
+  final String buyerId;
   final String buyerName;
-  final int sellerId;
+  final String sellerId;
   final String sellerName;
   final String address;
   final String payMethod;
-  final int subtotal;
   final int fee;
   final OrderStatus status;
   final DateTime createdAt;
   final List<OrderItem> items;
 
+  int get subtotal => items.fold(0, (sum, i) => sum + i.total);
   int get total => subtotal + fee;
   double get totalKg => items.fold(0, (sum, i) => sum + i.kg);
-  String get number => '${10000 + id}';
+
+  /// Хэрэглэгчид харуулах богино дугаар.
+  String get number => id.substring(0, 6).toUpperCase();
 }
 
 class OrderItem {
-  OrderItem.fromRow(DbRow r)
-    : productId = r['product_id'] as int,
-      name = r['name'] as String,
-      price = r['price'] as int,
-      kg = (r['kg'] as num).toDouble();
+  OrderItem.fromJson(this.productId, Map<dynamic, dynamic> json)
+    : name = json['name'] as String,
+      price = _int(json['price']),
+      kg = _double(json['kg']);
 
-  final int productId;
+  final String productId;
   final String name;
   final int price;
   final double kg;
@@ -152,20 +165,19 @@ class OrderItem {
 }
 
 class Review {
-  Review.fromRow(DbRow r)
-    : id = r['id'] as int,
-      productId = r['product_id'] as int,
-      productName = r['product_name'] as String,
-      userId = r['user_id'] as int,
-      userName = r['user_name'] as String,
-      rating = r['rating'] as int,
-      comment = r['comment'] as String,
-      createdAt = _date(r['created_at']);
+  Review.fromJson(this.id, Json json)
+    : productId = json['productId'] as String,
+      productName = json['productName'] as String,
+      userId = json['userId'] as String,
+      userName = json['userName'] as String,
+      rating = _int(json['rating']),
+      comment = json['comment'] as String,
+      createdAt = _date(json['createdAt']);
 
-  final int id;
-  final int productId;
+  final String id;
+  final String productId;
   final String productName;
-  final int userId;
+  final String userId;
   final String userName;
   final int rating;
   final String comment;

@@ -1,13 +1,35 @@
-import 'package:sqflite/sqflite.dart';
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:cloud_firestore/cloud_firestore.dart' hide Order;
+import 'package:firebase_auth/firebase_auth.dart' as auth;
 
 import '../constants.dart';
 import 'models.dart';
-import 'password.dart';
 
 /// Хэрэглэгчид шууд харуулах алдаа.
 class AppError implements Exception {
   const AppError(this.message);
   final String message;
+
+  /// Firebase-ийн алдааг монгол мессеж болгоно.
+  factory AppError.firebase(FirebaseException e) => AppError(switch (e.code) {
+    'invalid-credential' ||
+    'wrong-password' ||
+    'user-not-found' => 'И-мэйл эсвэл нууц үг буруу байна.',
+    'email-already-in-use' => 'Энэ и-мэйл бүртгэлтэй байна.',
+    'invalid-email' => 'И-мэйл хаяг буруу байна.',
+    'weak-password' => 'Нууц үг хэт сул байна.',
+    'user-disabled' => 'Энэ бүртгэлийг хаасан байна.',
+    'too-many-requests' =>
+      'Хэт олон оролдлоо. Түр хүлээгээд дахин оролдоно уу.',
+    'network-request-failed' ||
+    'unavailable' => 'Интернэт холболтоо шалгана уу.',
+    'operation-not-allowed' || 'configuration-not-found' =>
+      'Firebase дээр и-мэйлээр нэвтрэх боломжийг асаагаагүй байна.',
+    'permission-denied' => 'Танд энэ үйлдлийг хийх эрх алга.',
+    _ => 'Алдаа гарлаа (${e.code}). Дахин оролдоно уу.',
+  });
 
   @override
   String toString() => message;
@@ -24,218 +46,211 @@ enum ProductSort {
 
 enum OrderScope { buyer, seller, all }
 
-/// Өгөгдлийн сантай харилцах цорын ганц давхарга. Дараа нь сервертэй
-/// холбохдоо зөвхөн энэ классыг солино.
+/// Firebase-тэй харилцах цорын ганц давхарга. Эрхийн жинхэнэ шалгалт
+/// `firestore.rules`-д байгаа; эндхийнх нь ойлгомжтой мессеж өгөхөд зориулсан.
 class Repository {
-  Repository(this._db);
-  final Database _db;
+  Repository(this._db, this._auth);
+  final FirebaseFirestore _db;
+  final auth.FirebaseAuth _auth;
 
-  void _requireAdmin(User user) {
-    if (!user.isAdmin) throw const AppError('Зөвхөн админ хийх эрхтэй.');
-  }
+  /// Нэг захиалгын тооцоонд багтах махны төрлийн дээд тоо (firestore.rules).
+  static const maxOrderLines = 8;
+
+  CollectionReference<Json> get _users => _db.collection('users');
+  CollectionReference<Json> get _products => _db.collection('products');
+  CollectionReference<Json> get _orders => _db.collection('orders');
+  CollectionReference<Json> get _reviews => _db.collection('reviews');
+  CollectionReference<Json> _cart(String userId) =>
+      _users.doc(userId).collection('cart');
+  CollectionReference<Json> _addresses(String userId) =>
+      _users.doc(userId).collection('addresses');
 
   // --------------------------------------------------------------- Бүртгэл
 
-  Future<User?> userById(int id) async {
-    final rows = await _db.query('users', where: 'id = ?', whereArgs: [id]);
-    return rows.isEmpty ? null : User.fromRow(rows.first);
+  Future<User?> userById(String id) async {
+    final doc = await _users.doc(id).get();
+    return doc.exists ? User.fromJson(doc.id, doc.data()!) : null;
   }
 
   Future<User?> currentUser() async {
-    final rows = await _db.query('session');
-    return rows.isEmpty ? null : userById(rows.first['user_id'] as int);
+    final account = await _auth.authStateChanges().first;
+    return account == null ? null : _profile(account);
   }
 
   Future<User> register(String name, String email, String password) async {
-    final hash = await hashPassword(password);
-    final int id;
-    try {
-      id = await _db.insert('users', {
-        'name': name.trim(),
-        'email': email.trim().toLowerCase(),
-        'password_hash': hash,
-      });
-    } on DatabaseException catch (e) {
-      if (e.isUniqueConstraintError()) {
-        throw const AppError('Энэ и-мэйл бүртгэлтэй байна.');
-      }
-      rethrow;
-    }
-    return _startSession(id);
+    final credential = await _auth.createUserWithEmailAndPassword(
+      email: email.trim(),
+      password: password,
+    );
+    return _profile(credential.user!, name: name.trim());
   }
 
   Future<User> login(String email, String password) async {
-    final rows = await _db.query(
-      'users',
-      where: 'email = ?',
-      whereArgs: [email.trim().toLowerCase()],
+    final credential = await _auth.signInWithEmailAndPassword(
+      email: email.trim(),
+      password: password,
     );
-    if (rows.isEmpty ||
-        !await verifyPassword(
-          password,
-          rows.first['password_hash'] as String,
-        )) {
-      throw const AppError('И-мэйл эсвэл нууц үг буруу байна.');
-    }
-    return _startSession(rows.first['id'] as int);
+    return _profile(credential.user!);
   }
 
-  Future<User> _startSession(int userId) async {
-    await _db.insert('session', {
-      'id': 1,
-      'user_id': userId,
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
-    return (await userById(userId))!;
+  /// Профайлыг уншина. Бүртгүүлэх үед сүлжээ тасарч үүсээгүй үлдсэн бол
+  /// дараагийн нэвтрэлтээр үүсгэнэ.
+  Future<User> _profile(auth.User account, {String? name}) async {
+    final existing = await userById(account.uid);
+    if (existing != null) return existing;
+    final email = account.email!;
+    await _users.doc(account.uid).set({
+      'name': name ?? email.split('@').first,
+      'email': email,
+      'isAdmin': false,
+      'sellerStatus': SellerStatus.none.name,
+      'payMethod': payMethods.first,
+      'notifyDelivery': true,
+      'notifyNew': false,
+    });
+    return (await userById(account.uid))!;
   }
 
-  Future<void> logout() => _db.delete('session');
+  Future<void> logout() => _auth.signOut();
 
   Future<void> changePassword(User user, String current, String next) async {
-    final rows = await _db.query(
-      'users',
-      columns: ['password_hash'],
-      where: 'id = ?',
-      whereArgs: [user.id],
-    );
-    if (!await verifyPassword(current, rows.first['password_hash'] as String)) {
-      throw const AppError('Одоогийн нууц үг буруу байна.');
+    final account = _auth.currentUser!;
+    try {
+      await account.reauthenticateWithCredential(
+        auth.EmailAuthProvider.credential(email: user.email, password: current),
+      );
+    } on FirebaseException catch (e) {
+      if (e.code == 'invalid-credential' || e.code == 'wrong-password') {
+        throw const AppError('Одоогийн нууц үг буруу байна.');
+      }
+      rethrow;
     }
-    await _updateUser(user.id, {'password_hash': await hashPassword(next)});
+    await account.updatePassword(next);
   }
 
   Future<void> setNotifyDelivery(User user, bool on) =>
-      _updateUser(user.id, {'notify_delivery': on ? 1 : 0});
+      _users.doc(user.id).update({'notifyDelivery': on});
 
   Future<void> setNotifyNew(User user, bool on) =>
-      _updateUser(user.id, {'notify_new': on ? 1 : 0});
+      _users.doc(user.id).update({'notifyNew': on});
 
   Future<void> setPayMethod(User user, String method) =>
-      _updateUser(user.id, {'pay_method': method});
+      _users.doc(user.id).update({'payMethod': method});
 
-  Future<void> _updateUser(int id, DbRow values) =>
-      _db.update('users', values, where: 'id = ?', whereArgs: [id]);
+  /// Өөр төхөөрөмж дээр хийсэн, тухайн хэрэглэгчид хамаатай өөрчлөлтүүд.
+  List<Stream<Object?>> changes(User user) => user.isAdmin
+      ? [_pendingSellers.snapshots(), _orders.snapshots()]
+      : [
+          _users.doc(user.id).snapshots(),
+          for (final scope in [OrderScope.buyer, OrderScope.seller])
+            _ordersOf(user, scope).snapshots(),
+        ];
 
   // ----------------------------------------------------- Худалдагчийн эрх
 
-  Future<void> requestSeller(User user, String location, String phone) async {
-    if (user.isSeller) return;
-    await _updateUser(user.id, {
-      'seller_status': SellerStatus.pending.name,
-      'seller_location': location,
-      'seller_phone': phone.trim(),
-    });
+  Query<Json> get _pendingSellers =>
+      _users.where('sellerStatus', isEqualTo: SellerStatus.pending.name);
+
+  Future<void> requestSeller(User user, String location, String phone) =>
+      _users.doc(user.id).update({
+        'sellerStatus': SellerStatus.pending.name,
+        'sellerLocation': location,
+        'sellerPhone': phone.trim(),
+      });
+
+  Future<List<User>> sellerRequests() async {
+    final result = await _pendingSellers.get();
+    return [for (final d in result.docs) User.fromJson(d.id, d.data())];
   }
 
-  Future<List<User>> sellerRequests(User admin) async {
-    _requireAdmin(admin);
-    final rows = await _db.query(
-      'users',
-      where: 'seller_status = ?',
-      whereArgs: [SellerStatus.pending.name],
-    );
-    return rows.map(User.fromRow).toList();
-  }
-
-  Future<void> decideSeller(
-    User admin,
-    int userId, {
-    required bool approve,
-  }) async {
-    _requireAdmin(admin);
+  Future<void> decideSeller(String userId, {required bool approve}) {
     final status = approve ? SellerStatus.approved : SellerStatus.rejected;
-    await _updateUser(userId, {'seller_status': status.name});
+    return _users.doc(userId).update({'sellerStatus': status.name});
   }
 
   // ------------------------------------------------------------------ Зар
-
-  static const _productSql = '''
-    SELECT p.*, u.name AS seller_name,
-      (SELECT AVG(rating) FROM reviews WHERE product_id = p.id) AS rating,
-      (SELECT COUNT(*) FROM reviews WHERE product_id = p.id) AS review_count
-    FROM products p JOIN users u ON u.id = p.seller_id
-    WHERE p.deleted = 0''';
 
   Future<List<Product>> products({
     String search = '',
     String? type,
     ProductSort sort = ProductSort.newest,
-    int? sellerId,
+    String? sellerId,
   }) async {
-    final order = switch (sort) {
-      ProductSort.newest => 'p.id DESC',
-      ProductSort.priceDesc => 'p.price DESC, p.id DESC',
-      ProductSort.priceAsc => 'p.price ASC, p.id DESC',
-    };
-    final rows = await _db.rawQuery(
-      '$_productSql'
-      '${type == null ? '' : ' AND p.type = ?'}'
-      '${sellerId == null ? '' : ' AND p.seller_id = ?'}'
-      ' ORDER BY $order',
-      [?type, ?sellerId],
-    );
-    // SQLite кирилл үсгийн том/жижгийг ялгадаг тул нэрээр хайхыг энд хийнэ.
+    Query<Json> query = _products.where('deleted', isEqualTo: false);
+    if (type != null) query = query.where('type', isEqualTo: type);
+    if (sellerId != null) query = query.where('sellerId', isEqualTo: sellerId);
+    final result = await query.get();
+    // Firestore текстийн хэсгээр хайдаггүй тул хайлт, эрэмбийг энд хийнэ.
     final needle = search.trim().toLowerCase();
-    return rows
-        .map(Product.fromRow)
+    int newest(Product a, Product b) => b.createdAt.compareTo(a.createdAt);
+    return [for (final d in result.docs) Product.fromJson(d.id, d.data())]
         .where((p) => p.name.toLowerCase().contains(needle))
-        .toList();
+        .toList()
+      ..sort((a, b) {
+        final byPrice = switch (sort) {
+          ProductSort.newest => 0,
+          ProductSort.priceDesc => b.price.compareTo(a.price),
+          ProductSort.priceAsc => a.price.compareTo(b.price),
+        };
+        return byPrice != 0 ? byPrice : newest(a, b);
+      });
   }
 
-  Future<Product?> product(int id) async {
-    final rows = await _db.rawQuery('$_productSql AND p.id = ?', [id]);
-    return rows.isEmpty ? null : Product.fromRow(rows.first);
+  Future<Product?> product(String id) async =>
+      _activeProduct(await _products.doc(id).get());
+
+  Product? _activeProduct(DocumentSnapshot<Json> doc) {
+    if (!doc.exists) return null;
+    final product = Product.fromJson(doc.id, doc.data()!);
+    return product.deleted ? null : product;
   }
 
   /// [id] null бол шинэ зар нэмнэ, үгүй бол өөрийн зарыг засна.
-  Future<void> saveProduct(User seller, int? id, DbRow values) async {
+  Future<void> saveProduct(
+    User seller,
+    String? id, {
+    required Json values,
+    required Uint8List? image,
+  }) async {
     if (!seller.isSeller) {
       throw const AppError('Зөвхөн баталгаажсан худалдагч зар тавина.');
     }
-    if (id == null) {
-      await _db.insert('products', {...values, 'seller_id': seller.id});
-    } else {
-      await _db.update(
-        'products',
-        values,
-        where: 'id = ? AND seller_id = ?',
-        whereArgs: [id, seller.id],
-      );
-    }
+    final data = {...values, 'image': image == null ? null : Blob(image)};
+    if (id != null) return _products.doc(id).update(data);
+    await _products.add({
+      ...data,
+      'sellerId': seller.id,
+      'sellerName': seller.name,
+      'ratingSum': 0,
+      'ratingCount': 0,
+      'lastOrderId': null,
+      'deleted': false,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
   }
 
   /// Өмнөх захиалга эвдрэхээс сэргийлж зарыг нууж устгана.
-  Future<void> deleteProduct(User actor, int id) => _db.update(
-    'products',
-    {'deleted': 1},
-    where: actor.isAdmin ? 'id = ?' : 'id = ? AND seller_id = ?',
-    whereArgs: [id, if (!actor.isAdmin) actor.id],
-  );
+  Future<void> deleteProduct(String id) =>
+      _products.doc(id).update({'deleted': true});
 
   // ----------------------------------------------------------------- Сагс
 
-  Future<List<CartLine>> cart(int userId) async {
-    final rows = await _db.query(
-      'cart_items',
-      where: 'user_id = ?',
-      whereArgs: [userId],
+  Future<List<CartLine>> cart(String userId) async {
+    final items = await _cart(userId).get();
+    final lines = await Future.wait(
+      items.docs.map((item) async {
+        final found = await product(item.id);
+        return found == null
+            ? null
+            : CartLine(found, (item.data()['kg'] as num).toDouble());
+      }),
     );
-    final lines = <CartLine>[];
-    for (final row in rows) {
-      final item = await product(row['product_id'] as int);
-      if (item != null) {
-        lines.add(CartLine(item, (row['kg'] as num).toDouble()));
-      }
-    }
-    return lines;
+    return lines.nonNulls.toList();
   }
 
   Future<void> addToCart(User user, Product product, double kg) async {
-    final rows = await _db.query(
-      'cart_items',
-      where: 'user_id = ? AND product_id = ?',
-      whereArgs: [user.id, product.id],
-    );
-    final existing = rows.isEmpty ? 0.0 : (rows.first['kg'] as num).toDouble();
+    final item = await _cart(user.id).doc(product.id).get();
+    final existing = (item.data()?['kg'] as num?)?.toDouble() ?? 0;
     await setCartKg(user, product, existing + kg);
   }
 
@@ -246,60 +261,41 @@ class Repository {
     if (kg > product.stock) {
       throw AppError('Үлдэгдэл хүрэлцэхгүй: ${formatKg(product.stock)}.');
     }
-    await _db.insert('cart_items', {
-      'user_id': user.id,
-      'product_id': product.id,
-      'kg': kg,
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _cart(user.id).doc(product.id).set({'kg': kg});
   }
 
-  Future<void> removeFromCart(User user, int productId) => _db.delete(
-    'cart_items',
-    where: 'user_id = ? AND product_id = ?',
-    whereArgs: [user.id, productId],
-  );
+  Future<void> removeFromCart(User user, String productId) =>
+      _cart(user.id).doc(productId).delete();
 
   // ----------------------------------------------------------------- Хаяг
 
-  Future<List<Address>> addresses(int userId) async {
-    final rows = await _db.query(
-      'addresses',
-      where: 'user_id = ?',
-      whereArgs: [userId],
-      orderBy: 'is_default DESC, id DESC',
-    );
-    return rows.map(Address.fromRow).toList();
+  Future<List<Address>> addresses(String userId) async {
+    final result = await _addresses(userId).get();
+    final all = [for (final d in result.docs) Address.fromJson(d.id, d.data())];
+    return [
+      ...all.where((a) => a.isDefault),
+      ...all.where((a) => !a.isDefault),
+    ];
   }
 
-  Future<void> saveAddress(User user, int? id, DbRow values) async {
-    if (id == null) {
-      final isFirst = (await addresses(user.id)).isEmpty;
-      await _db.insert('addresses', {
-        ...values,
-        'user_id': user.id,
-        'is_default': isFirst ? 1 : 0,
+  Future<void> saveAddress(User user, String? id, Json values) async {
+    if (id != null) return _addresses(user.id).doc(id).update(values);
+    final isFirst = (await addresses(user.id)).isEmpty;
+    await _addresses(user.id).add({...values, 'isDefault': isFirst});
+  }
+
+  Future<void> setDefaultAddress(User user, String id) async {
+    final batch = _db.batch();
+    for (final address in await addresses(user.id)) {
+      batch.update(_addresses(user.id).doc(address.id), {
+        'isDefault': address.id == id,
       });
-    } else {
-      await _db.update(
-        'addresses',
-        values,
-        where: 'id = ? AND user_id = ?',
-        whereArgs: [id, user.id],
-      );
     }
+    await batch.commit();
   }
-
-  Future<void> setDefaultAddress(User user, int id) => _db.rawUpdate(
-    'UPDATE addresses SET is_default = (id = ?) WHERE user_id = ?',
-    [id, user.id],
-  );
 
   Future<void> deleteAddress(User user, Address address) async {
-    await _db.delete(
-      'addresses',
-      where: 'id = ? AND user_id = ?',
-      whereArgs: [address.id, user.id],
-    );
+    await _addresses(user.id).doc(address.id).delete();
     if (address.isDefault) {
       final rest = await addresses(user.id);
       if (rest.isNotEmpty) await setDefaultAddress(user, rest.first.id);
@@ -316,173 +312,214 @@ class Repository {
     Address address,
     String payMethod, {
     required bool clearCart,
-  }) => _db.transaction((txn) async {
-    final bySeller = <int, List<CartLine>>{};
+  }) async {
+    if (lines.length > maxOrderLines) {
+      throw const AppError(
+        'Нэг удаад $maxOrderLines хүртэл төрлийн мах захиална уу.',
+      );
+    }
+    final bySeller = <String, List<CartLine>>{};
     for (final line in lines) {
       if (line.product.sellerId == buyer.id) {
         throw const AppError('Өөрийн зарыг худалдан авах боломжгүй.');
       }
       bySeller.putIfAbsent(line.product.sellerId, () => []).add(line);
     }
-    for (final MapEntry(key: sellerId, value: group) in bySeller.entries) {
-      final orderId = await txn.insert('orders', {
-        'buyer_id': buyer.id,
-        'seller_id': sellerId,
-        'address': address.text,
-        'pay_method': payMethod,
-        'subtotal': group.fold<int>(0, (sum, l) => sum + l.total),
-        'delivery_fee': deliveryFee,
-        'created_at': DateTime.now().millisecondsSinceEpoch,
-      });
-      for (final line in group) {
-        final product = line.product;
-        final updated = await txn.rawUpdate(
-          'UPDATE products SET stock = stock - ? '
-          'WHERE id = ? AND deleted = 0 AND price = ? AND stock >= ?',
-          [line.kg, product.id, product.price, line.kg],
-        );
-        if (updated == 0) {
+
+    await _transaction((txn) async {
+      // Firestore-ийн гүйлгээнд бүх уншилт бичилтээс өмнө хийгдэнэ.
+      final stock = <String, double>{};
+      for (final CartLine(:product, :kg) in lines) {
+        final latest = _activeProduct(await txn.get(_products.doc(product.id)));
+        if (latest == null ||
+            latest.price != product.price ||
+            latest.name != product.name ||
+            latest.stock < kg) {
           throw AppError(
             '"${product.name}" хүрэлцэхгүй эсвэл зар нь өөрчлөгдсөн байна.',
           );
         }
-        await txn.insert('order_items', {
-          'order_id': orderId,
-          'product_id': product.id,
-          'name': product.name,
-          'price': product.price,
-          'kg': line.kg,
-        });
+        stock[product.id] = latest.stock;
       }
-    }
-    if (clearCart) {
-      await txn.delete(
-        'cart_items',
-        where: 'user_id = ?',
-        whereArgs: [buyer.id],
-      );
-    }
-  });
 
-  static const _orderSql = '''
-    SELECT o.*, b.name AS buyer_name, s.name AS seller_name
-    FROM orders o
-    JOIN users b ON b.id = o.buyer_id
-    JOIN users s ON s.id = o.seller_id''';
+      for (final MapEntry(key: sellerId, value: group) in bySeller.entries) {
+        final order = _orders.doc();
+        txn.set(order, {
+          'buyerId': buyer.id,
+          'buyerName': buyer.name,
+          'sellerId': sellerId,
+          'sellerName': group.first.product.sellerName,
+          'address': address.text,
+          'payMethod': payMethod,
+          'deliveryFee': deliveryFee,
+          'status': OrderStatus.pending.name,
+          'createdAt': FieldValue.serverTimestamp(),
+          'items': {
+            for (final CartLine(:product, :kg) in group)
+              product.id: {
+                'name': product.name,
+                'price': product.price,
+                'kg': kg,
+              },
+          },
+          'productIds': [for (final line in group) line.product.id],
+        });
+        for (final CartLine(:product, :kg) in group) {
+          txn.update(_products.doc(product.id), {
+            'stock': stock[product.id]! - kg,
+            'lastOrderId': order.id,
+          });
+          if (clearCart) txn.delete(_cart(buyer.id).doc(product.id));
+        }
+      }
+    });
+  }
+
+  /// Вэб дээр гүйлгээн доторх [AppError] ороогдож ирдэг тул хадгалж
+  /// байгаад хэвээр нь дахин шиднэ.
+  Future<void> _transaction(Future<void> Function(Transaction) body) async {
+    AppError? failure;
+    try {
+      await _db.runTransaction((txn) async {
+        failure = null;
+        try {
+          await body(txn);
+        } on AppError catch (e) {
+          failure = e;
+          rethrow;
+        }
+      });
+    } catch (_) {
+      if (failure != null) throw failure!;
+      rethrow;
+    }
+  }
+
+  Query<Json> _ordersOf(User user, OrderScope scope) => switch (scope) {
+    OrderScope.buyer => _orders.where('buyerId', isEqualTo: user.id),
+    OrderScope.seller => _orders.where('sellerId', isEqualTo: user.id),
+    OrderScope.all => _orders,
+  };
 
   Future<List<Order>> orders(User user, OrderScope scope) async {
-    if (scope == OrderScope.all) _requireAdmin(user);
-    final where = switch (scope) {
-      OrderScope.buyer => ' WHERE o.buyer_id = ?',
-      OrderScope.seller => ' WHERE o.seller_id = ?',
-      OrderScope.all => '',
-    };
-    final rows = await _db.rawQuery('$_orderSql$where ORDER BY o.id DESC', [
-      if (scope != OrderScope.all) user.id,
-    ]);
-    return [for (final row in rows) await _withItems(row)];
+    final result = await _ordersOf(user, scope).get();
+    return [for (final d in result.docs) Order.fromJson(d.id, d.data())]
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
   }
 
-  Future<Order?> order(User user, int id) async {
-    final rows = await _db.rawQuery('$_orderSql WHERE o.id = ?', [id]);
-    if (rows.isEmpty) return null;
-    final order = await _withItems(rows.first);
-    final allowed =
-        user.isAdmin || order.buyerId == user.id || order.sellerId == user.id;
-    return allowed ? order : null;
-  }
-
-  Future<Order> _withItems(DbRow row) async {
-    final items = await _db.query(
-      'order_items',
-      where: 'order_id = ?',
-      whereArgs: [row['id']],
-    );
-    return Order.fromRow(row, items.map(OrderItem.fromRow).toList());
+  Future<Order?> order(String id) async {
+    final doc = await _orders.doc(id).get();
+    return doc.exists ? Order.fromJson(doc.id, doc.data()!) : null;
   }
 
   /// Зөвшөөрөгдөх шилжилт: хүлээгдэж буй → батлагдсан/цуцлагдсан,
   /// батлагдсан → хүргэгдсэн/цуцлагдсан. Цуцлахад үлдэгдэл буцаж нэмэгдэнэ.
-  Future<void> setOrderStatus(User seller, Order order, OrderStatus next) =>
-      _db.transaction((txn) async {
-        final from = switch (next) {
-          OrderStatus.approved => [OrderStatus.pending],
-          OrderStatus.delivered => [OrderStatus.approved],
-          OrderStatus.cancelled => [OrderStatus.pending, OrderStatus.approved],
-          OrderStatus.pending => throw const AppError('Буруу төлөв.'),
-        };
-        final updated = await txn.update(
-          'orders',
-          {'status': next.name},
-          where:
-              'id = ? AND seller_id = ? AND '
-              'status IN (${List.filled(from.length, '?').join(',')})',
-          whereArgs: [order.id, seller.id, ...from.map((s) => s.name)],
-        );
-        if (updated == 0) {
-          throw const AppError('Захиалгын төлөвийг өөрчлөх боломжгүй.');
-        }
-        if (next == OrderStatus.cancelled) {
-          for (final item in order.items) {
-            await txn.rawUpdate(
-              'UPDATE products SET stock = stock + ? WHERE id = ?',
-              [item.kg, item.productId],
-            );
-          }
-        }
-      });
+  Future<void> setOrderStatus(Order order, OrderStatus next) => _transaction((
+    txn,
+  ) async {
+    final ref = _orders.doc(order.id);
+    final latest = Order.fromJson(order.id, (await txn.get(ref)).data()!);
+    final allowed = switch (latest.status) {
+      OrderStatus.pending => const {
+        OrderStatus.approved,
+        OrderStatus.cancelled,
+      },
+      OrderStatus.approved => const {
+        OrderStatus.delivered,
+        OrderStatus.cancelled,
+      },
+      OrderStatus.delivered || OrderStatus.cancelled => const <OrderStatus>{},
+    };
+    if (!allowed.contains(next)) {
+      throw const AppError('Захиалгын төлөвийг өөрчлөх боломжгүй.');
+    }
+    final stock = <String, double>{};
+    if (next == OrderStatus.cancelled) {
+      for (final item in latest.items) {
+        final doc = await txn.get(_products.doc(item.productId));
+        stock[item.productId] = Product.fromJson(doc.id, doc.data()!).stock;
+      }
+    }
+    txn.update(ref, {'status': next.name});
+    for (final item in latest.items) {
+      if (stock[item.productId] case final current?) {
+        txn.update(_products.doc(item.productId), {'stock': current + item.kg});
+      }
+    }
+  });
 
   // -------------------------------------------------------------- Үнэлгээ
 
-  Future<List<Review>> reviews({int? productId, int? userId}) async {
-    final rows = await _db.rawQuery(
-      '''
-      SELECT r.*, p.name AS product_name, u.name AS user_name
-      FROM reviews r
-      JOIN products p ON p.id = r.product_id
-      JOIN users u ON u.id = r.user_id
-      WHERE 1 = 1
-      ${productId == null ? '' : 'AND r.product_id = ?'}
-      ${userId == null ? '' : 'AND r.user_id = ?'}
-      ORDER BY r.created_at DESC, r.id DESC''',
-      [?productId, ?userId],
-    );
-    return rows.map(Review.fromRow).toList();
+  Future<List<Review>> reviews({String? productId, String? userId}) async {
+    Query<Json> query = _reviews;
+    if (productId != null) {
+      query = query.where('productId', isEqualTo: productId);
+    }
+    if (userId != null) query = query.where('userId', isEqualTo: userId);
+    final result = await query.get();
+    return [for (final d in result.docs) Review.fromJson(d.id, d.data())]
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
   }
 
   /// Зөвхөн хүргэгдсэн захиалгатай махыг үнэлнэ.
-  Future<bool> canReview(User user, int productId) async {
-    final rows = await _db.rawQuery(
-      '''
-      SELECT 1 FROM orders o JOIN order_items i ON i.order_id = o.id
-      WHERE o.buyer_id = ? AND i.product_id = ? AND o.status = 'delivered'
-      LIMIT 1''',
-      [user.id, productId],
-    );
-    return rows.isNotEmpty;
-  }
+  Future<bool> canReview(User user, String productId) async =>
+      await _deliveredOrder(user, productId) != null;
+
+  Future<Order?> _deliveredOrder(User user, String productId) async =>
+      (await orders(user, OrderScope.buyer))
+          .where(
+            (o) =>
+                o.status == OrderStatus.delivered &&
+                o.items.any((i) => i.productId == productId),
+          )
+          .firstOrNull;
 
   Future<void> saveReview(
     User user,
-    int productId,
+    String productId,
     int rating,
     String comment,
   ) async {
-    if (!await canReview(user, productId)) {
+    final order = await _deliveredOrder(user, productId);
+    if (order == null) {
       throw const AppError('Зөвхөн худалдан авсан махаа үнэлэх боломжтой.');
     }
-    await _db.insert('reviews', {
-      'product_id': productId,
-      'user_id': user.id,
-      'rating': rating,
-      'comment': comment.trim(),
-      'created_at': DateTime.now().millisecondsSinceEpoch,
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _transaction((txn) async {
+      final ref = _reviews.doc('${productId}_${user.id}');
+      final old = await txn.get(ref);
+      final product = await _readForRating(txn, productId);
+      final oldRating = (old.data()?['rating'] as num?)?.toInt() ?? 0;
+      txn.set(ref, {
+        'productId': productId,
+        'productName': product.name,
+        'userId': user.id,
+        'userName': user.name,
+        'orderId': order.id,
+        'rating': rating,
+        'comment': comment.trim(),
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+      txn.update(_products.doc(productId), {
+        'ratingSum': product.ratingSum - oldRating + rating,
+        'ratingCount': product.reviewCount + (old.exists ? 0 : 1),
+      });
+    });
   }
 
-  Future<void> deleteReview(User actor, int id) => _db.delete(
-    'reviews',
-    where: actor.isAdmin ? 'id = ?' : 'id = ? AND user_id = ?',
-    whereArgs: [id, if (!actor.isAdmin) actor.id],
-  );
+  Future<void> deleteReview(Review review) => _transaction((txn) async {
+    final ref = _reviews.doc(review.id);
+    final old = await txn.get(ref);
+    if (!old.exists) return;
+    final product = await _readForRating(txn, review.productId);
+    txn.delete(ref);
+    txn.update(_products.doc(review.productId), {
+      'ratingSum': product.ratingSum - (old.data()!['rating'] as num).toInt(),
+      'ratingCount': product.reviewCount - 1,
+    });
+  });
+
+  Future<Product> _readForRating(Transaction txn, String productId) async {
+    final doc = await txn.get(_products.doc(productId));
+    return Product.fromJson(doc.id, doc.data()!);
+  }
 }

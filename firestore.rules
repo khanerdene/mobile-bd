@@ -1,0 +1,265 @@
+rules_version = '2';
+
+// Апп сервергүй тул бүх эрх, тооцооны шалгалтыг энд хийнэ.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isMe(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+    function productPath(id) {
+      return /databases/$(database)/documents/products/$(id);
+    }
+    function orderPath(id) {
+      return /databases/$(database)/documents/orders/$(id);
+    }
+    function me() {
+      return get(userPath(request.auth.uid)).data;
+    }
+    function isAdmin() {
+      return signedIn() && me().isAdmin == true;
+    }
+    function changed() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+    function text(value, max) {
+      return value is string && value.size() > 0 && value.size() <= max;
+    }
+
+    // ------------------------------------------------------------ Хэрэглэгч
+    match /users/{uid} {
+      allow read: if isMe(uid) || isAdmin();
+
+      // isAdmin-г зөвхөн Firebase Console-оос true болгоно.
+      allow create: if isMe(uid)
+        && request.resource.data.keys().hasOnly([
+          'name', 'email', 'isAdmin', 'sellerStatus', 'payMethod',
+          'notifyDelivery', 'notifyNew'
+        ])
+        && text(request.resource.data.name, 100)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.isAdmin == false
+        && request.resource.data.sellerStatus == 'none';
+
+      allow update: if (isMe(uid) && (
+          changed().hasOnly(['payMethod', 'notifyDelivery', 'notifyNew'])
+          || (changed().hasOnly(['sellerStatus', 'sellerLocation', 'sellerPhone'])
+            && resource.data.sellerStatus in ['none', 'rejected']
+            && request.resource.data.sellerStatus == 'pending'
+            && text(request.resource.data.sellerLocation, 100)
+            && text(request.resource.data.sellerPhone, 20))
+        ))
+        || (isAdmin()
+          && changed().hasOnly(['sellerStatus'])
+          && resource.data.sellerStatus == 'pending'
+          && request.resource.data.sellerStatus in ['approved', 'rejected']);
+
+      match /cart/{productId} {
+        allow read, delete: if isMe(uid);
+        allow create, update: if isMe(uid)
+          && request.resource.data.keys().hasOnly(['kg'])
+          && request.resource.data.kg is number
+          && request.resource.data.kg > 0;
+      }
+
+      match /addresses/{id} {
+        allow read, delete: if isMe(uid);
+        allow create, update: if isMe(uid)
+          && request.resource.data.keys().hasOnly([
+            'name', 'phone', 'city', 'detail', 'isDefault'
+          ])
+          && text(request.resource.data.name, 100)
+          && text(request.resource.data.phone, 20)
+          && text(request.resource.data.city, 100)
+          && text(request.resource.data.detail, 300)
+          && request.resource.data.isDefault is bool;
+      }
+    }
+
+    // ------------------------------------------------------------------ Зар
+    function validProduct(p) {
+      return p.keys().hasOnly([
+          'sellerId', 'sellerName', 'name', 'type', 'price', 'stock',
+          'location', 'description', 'image', 'ratingSum', 'ratingCount',
+          'lastOrderId', 'deleted', 'createdAt'
+        ])
+        && text(p.name, 100)
+        && text(p.type, 30)
+        && p.price is int && p.price > 0
+        && p.stock is number && p.stock >= 0
+        && text(p.location, 100)
+        && text(p.description, 1000)
+        && (p.image == null || p.image is bytes)
+        && p.deleted is bool;
+    }
+
+    // Захиалга үүсгэхтэй зэрэг худалдан авагч яг захиалсан жингээ хасна.
+    function isPurchase(productId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let order = getAfter(orderPath(after.lastOrderId)).data;
+      let item = order.items[productId];
+      return changed().hasOnly(['stock', 'lastOrderId'])
+        && !exists(orderPath(after.lastOrderId))
+        && before.deleted == false
+        && order.buyerId == request.auth.uid
+        && order.sellerId == before.sellerId
+        && order.sellerName == before.sellerName
+        && item.name == before.name
+        && item.price == before.price
+        && item.kg >= 0.5
+        && after.stock >= 0
+        && after.stock == before.stock - item.kg;
+    }
+
+    function reviewPath(productId) {
+      return /databases/$(database)/documents/reviews/$(productId + '_' + request.auth.uid);
+    }
+
+    // Нийлбэр үнэлгээ зөвхөн өөрийн үнэлгээний зөрүүгээр өөрчлөгдөнө.
+    function isRating(productId) {
+      let path = reviewPath(productId);
+      let oldRating = exists(path) ? get(path).data.rating : 0;
+      let newRating = existsAfter(path) ? getAfter(path).data.rating : 0;
+      let oldCount = exists(path) ? 1 : 0;
+      let newCount = existsAfter(path) ? 1 : 0;
+      return changed().hasOnly(['ratingSum', 'ratingCount'])
+        && request.resource.data.ratingSum
+          == resource.data.ratingSum - oldRating + newRating
+        && request.resource.data.ratingCount
+          == resource.data.ratingCount - oldCount + newCount;
+    }
+
+    match /products/{productId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && validProduct(request.resource.data)
+        && request.resource.data.sellerId == request.auth.uid
+        && request.resource.data.ratingSum == 0
+        && request.resource.data.ratingCount == 0
+        && request.resource.data.lastOrderId == null
+        && request.resource.data.deleted == false
+        && request.resource.data.createdAt == request.time
+        && me().sellerStatus == 'approved'
+        && request.resource.data.sellerName == me().name;
+
+      allow update: if signedIn() && (
+        (resource.data.sellerId == request.auth.uid
+          && changed().hasOnly([
+            'name', 'type', 'price', 'stock', 'location', 'description',
+            'image', 'deleted'
+          ])
+          && validProduct(request.resource.data)
+          && me().sellerStatus == 'approved')
+        || (changed().hasOnly(['stock', 'lastOrderId'])
+          && isPurchase(productId))
+        || (changed().hasOnly(['ratingSum', 'ratingCount'])
+          && (isRating(productId) || isAdmin()))
+        || (changed().hasOnly(['deleted']) && isAdmin())
+      );
+    }
+
+    // ------------------------------------------------------------- Захиалга
+    // lastOrderId-г зөвхөн isPurchase солих тул энэ таарвал тухайн бараа
+    // бүрийн үнэ, жин, үлдэгдэл шалгагдсан гэсэн үг.
+    function purchased(ids, i, orderId) {
+      return i >= ids.size()
+        || getAfter(productPath(ids[i])).data.lastOrderId == orderId;
+    }
+
+    match /orders/{orderId} {
+      allow read: if signedIn() && (
+        resource.data.buyerId == request.auth.uid
+        || resource.data.sellerId == request.auth.uid
+        || isAdmin()
+      );
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'buyerId', 'buyerName', 'sellerId', 'sellerName', 'address',
+          'payMethod', 'deliveryFee', 'status', 'createdAt', 'items',
+          'productIds'
+        ])
+        && request.resource.data.buyerId == request.auth.uid
+        && request.resource.data.sellerId != request.auth.uid
+        && text(request.resource.data.buyerName, 100)
+        && text(request.resource.data.address, 600)
+        && request.resource.data.payMethod in ['QPay', 'MonPay', 'Карт']
+        && request.resource.data.deliveryFee == 7000
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.productIds.size() > 0
+        && request.resource.data.productIds.size() <= 8
+        && request.resource.data.items.size()
+          == request.resource.data.productIds.size()
+        && request.resource.data.items.keys()
+          .hasOnly(request.resource.data.productIds)
+        && purchased(request.resource.data.productIds, 0, orderId)
+        && purchased(request.resource.data.productIds, 1, orderId)
+        && purchased(request.resource.data.productIds, 2, orderId)
+        && purchased(request.resource.data.productIds, 3, orderId)
+        && purchased(request.resource.data.productIds, 4, orderId)
+        && purchased(request.resource.data.productIds, 5, orderId)
+        && purchased(request.resource.data.productIds, 6, orderId)
+        && purchased(request.resource.data.productIds, 7, orderId);
+
+      allow update: if signedIn()
+        && resource.data.sellerId == request.auth.uid
+        && changed().hasOnly(['status'])
+        && ((resource.data.status == 'pending'
+            && request.resource.data.status in ['approved', 'cancelled'])
+          || (resource.data.status == 'approved'
+            && request.resource.data.status in ['delivered', 'cancelled']));
+    }
+
+    // -------------------------------------------------------------- Үнэлгээ
+    // Үнэлгээ бүрийг зарын нийлбэртэй нь хамт өөрчилнө.
+    function totalsMove(productId, ratingDelta, countDelta) {
+      let before = get(productPath(productId)).data;
+      let after = getAfter(productPath(productId)).data;
+      return after.ratingSum == before.ratingSum + ratingDelta
+        && after.ratingCount == before.ratingCount + countDelta;
+    }
+
+    function validReview(reviewId) {
+      let r = request.resource.data;
+      let order = get(orderPath(r.orderId)).data;
+      return r.keys().hasOnly([
+          'productId', 'productName', 'userId', 'userName', 'orderId',
+          'rating', 'comment', 'createdAt'
+        ])
+        && r.userId == request.auth.uid
+        && reviewId == r.productId + '_' + r.userId
+        && r.rating is int && r.rating >= 1 && r.rating <= 5
+        && r.comment is string && r.comment.size() <= 500
+        && text(r.userName, 100)
+        && r.createdAt == request.time
+        && order.buyerId == request.auth.uid
+        && order.status == 'delivered'
+        && r.productId in order.productIds
+        && r.productName == get(productPath(r.productId)).data.name;
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && validReview(reviewId)
+        && totalsMove(request.resource.data.productId,
+          request.resource.data.rating, 1);
+      allow update: if signedIn()
+        && resource.data.userId == request.auth.uid
+        && validReview(reviewId)
+        && totalsMove(resource.data.productId,
+          request.resource.data.rating - resource.data.rating, 0);
+      allow delete: if signedIn()
+        && (resource.data.userId == request.auth.uid || isAdmin())
+        && totalsMove(resource.data.productId, -resource.data.rating, -1);
+    }
+  }
+}

@@ -2,19 +2,63 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import 'constants.dart';
-import 'data/database.dart';
-import 'data/repository.dart';
+import 'data/firebase.dart';
 import 'screens/admin_screen.dart';
 import 'screens/auth_screens.dart';
 import 'screens/catalog_screen.dart';
 import 'state/app_state.dart';
 import 'theme.dart';
+import 'widgets/common.dart';
 
-Future<void> main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  final app = AppState(Repository(await openAppDatabase()));
-  await app.restore();
-  runApp(MakhMarketApp(app));
+  runApp(const StartupApp());
+}
+
+/// Firebase-тэй холбогдож, нэвтрэлтийг сэргээгээд аппыг нээнэ.
+class StartupApp extends StatefulWidget {
+  const StartupApp({super.key});
+
+  @override
+  State<StartupApp> createState() => _StartupAppState();
+}
+
+class _StartupAppState extends State<StartupApp> {
+  AppState? _app;
+  late Future<void> _ready = _connect();
+
+  Future<void> _connect() async {
+    final app = _app ??= AppState(await connectFirebase());
+    await app.restore();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder(
+    future: _ready,
+    builder: (context, snapshot) {
+      final done = snapshot.connectionState == ConnectionState.done;
+      if (done && !snapshot.hasError) return MakhMarketApp(_app!);
+      return MaterialApp(
+        title: appName,
+        debugShowCheckedModeBanner: false,
+        theme: buildTheme(),
+        home: Scaffold(
+          body: !done
+              ? const Center(child: CircularProgressIndicator())
+              : Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    EmptyView(Icons.cloud_off, '${snapshot.error}'),
+                    FilledButton(
+                      onPressed: () => setState(() => _ready = _connect()),
+                      child: const Text('Дахин оролдох'),
+                    ),
+                  ],
+                ),
+        ),
+      );
+    },
+  );
 }
 
 class MakhMarketApp extends StatelessWidget {

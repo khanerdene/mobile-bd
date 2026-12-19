@@ -22,7 +22,7 @@ class CheckoutScreen extends StatefulWidget {
 }
 
 class _CheckoutScreenState extends State<CheckoutScreen> {
-  int? _addressId;
+  String? _addressId;
   late String _payMethod = context.read<AppState>().user!.payMethod;
 
   Future<void> _submit(Address address) async {

@@ -62,6 +62,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
   @override
   Widget build(BuildContext context) {
     final cartCount = context.watch<AppState>().cart.length;
+    final textScaleExtra = MediaQuery.textScalerOf(context).scale(16) - 16;
+    final gridItemExtent =
+        240.0 + (textScaleExtra > 0 ? 4 * textScaleExtra : 0);
     return Scaffold(
       appBar: AppBar(
         centerTitle: false,
@@ -139,13 +142,12 @@ class _CatalogScreenState extends State<CatalogScreen> {
                   : _grid
                   ? GridView.builder(
                       padding: const EdgeInsets.all(16),
-                      gridDelegate:
-                          const SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: 2,
-                            mainAxisSpacing: 14,
-                            crossAxisSpacing: 14,
-                            mainAxisExtent: 240,
-                          ),
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 2,
+                        mainAxisSpacing: 14,
+                        crossAxisSpacing: 14,
+                        mainAxisExtent: gridItemExtent,
+                      ),
                       itemCount: products.length,
                       itemBuilder: (_, i) => _ProductCard(products[i], true),
                     )
@@ -227,25 +229,12 @@ class _ProductCard extends StatelessWidget {
                 info,
               ],
             )
-          : IntrinsicHeight(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SizedBox(width: 110, child: _FillImage(product)),
-                  Expanded(child: info),
-                ],
-              ),
+          : Row(
+              children: [
+                SizedBox(width: 110, height: 120, child: ProductImage(product)),
+                Expanded(child: info),
+              ],
             ),
     );
   }
-}
-
-/// Мөрийн өндрийг зураг биш, текст тодорхойлно.
-class _FillImage extends StatelessWidget {
-  const _FillImage(this.product);
-  final Product product;
-
-  @override
-  Widget build(BuildContext context) =>
-      Stack(children: [Positioned.fill(child: ProductImage(product))]);
 }

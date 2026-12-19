@@ -10,7 +10,7 @@ import '../widgets/common.dart';
 /// Нэг махны бүх үнэлгээ.
 class ReviewsScreen extends StatelessWidget {
   const ReviewsScreen(this.productId, {super.key});
-  final int productId;
+  final String productId;
 
   @override
   Widget build(BuildContext context) => Loader<(List<Review>, bool)>(
@@ -88,9 +88,7 @@ Future<void> deleteReview(BuildContext context, Review review) async {
   if (!context.mounted) return;
   await guard(
     context,
-    () => context.read<AppState>().run(
-      (repo, user) => repo.deleteReview(user, review.id),
-    ),
+    () => context.read<AppState>().run((repo, _) => repo.deleteReview(review)),
   );
 }
 
@@ -145,13 +143,13 @@ class ReviewCard extends StatelessWidget {
 
 Future<void> showReviewSheet(
   BuildContext context,
-  int productId,
+  String productId,
   Review? existing,
 ) => showFormSheet(context, _ReviewForm(productId, existing));
 
 class _ReviewForm extends StatefulWidget {
   const _ReviewForm(this.productId, this.existing);
-  final int productId;
+  final String productId;
   final Review? existing;
 
   @override

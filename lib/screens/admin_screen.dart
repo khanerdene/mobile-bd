@@ -46,7 +46,7 @@ class AdminScreen extends StatelessWidget {
       body: TabBarView(
         children: [
           _list<User>(
-            load: (repo, user) => repo.sellerRequests(user),
+            load: (repo, _) => repo.sellerRequests(),
             empty: 'Шинэ хүсэлт алга байна.',
             item: _SellerRequestCard.new,
           ),
@@ -94,7 +94,7 @@ class _SellerRequestCard extends StatelessWidget {
   Future<void> _decide(BuildContext context, bool approve) => guard(
     context,
     () => context.read<AppState>().run(
-      (repo, admin) => repo.decideSeller(admin, applicant.id, approve: approve),
+      (repo, _) => repo.decideSeller(applicant.id, approve: approve),
     ),
     success: approve ? 'Хүсэлтийг баталлаа.' : 'Хүсэлтийг цуцаллаа.',
   );
